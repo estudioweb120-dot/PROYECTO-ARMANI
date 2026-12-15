@@ -1,0 +1,388 @@
+<!doctype html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Predictor Cripto (simulado)</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;padding:16px;background:#0d1117;color:#e6edf3;font:15px system-ui,sans-serif}
+main{max-width:980px;margin:auto}
+h1{font-size:20px;margin:0 0 4px}h2{font-size:14px;margin:0 0 8px;color:#8b949e}
+small,.gris{color:#8b949e}
+.barra{display:flex;flex-wrap:wrap;gap:8px;margin:12px 0}
+input,select,button{background:#161b22;color:#e6edf3;border:1px solid #30363d;border-radius:8px;padding:9px 12px;font:inherit}
+button{cursor:pointer}
+.rejilla{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.caja{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:14px;margin-bottom:12px}
+.grande{font-size:28px;font-weight:700}
+.verde{color:#3fb950}.rojo{color:#f85149}.amarillo{color:#d29922}
+table{width:100%;border-collapse:collapse}td,th{padding:4px 2px;text-align:right}td:first-child,th:first-child{text-align:left}
+canvas{width:100%;height:180px;display:block}
+</style>
+</head>
+<body>
+<main>
+<h1>Predictor Cripto <small>modo simulado, no usa plata real</small></h1>
+<div id="estado" class="gris">Cargando…</div>
+<div class="barra">
+  <input id="moneda" list="monedas" value="BTC" size="8" aria-label="Moneda">
+  <datalist id="monedas"><option>BTC</option><option>ETH</option><option>SOL</option><option>BNB</option><option>XRP</option><option>DOGE</option><option>ADA</option></datalist>
+  <select id="velocidad" aria-label="Velocidad">
+    <option value="1m">Cada 1 minuto</option><option value="5m">Cada 5 minutos</option>
+    <option value="15m">Cada 15 minutos</option><option value="1h" selected>Cada 1 hora</option>
+    <option value="4h">Cada 4 horas</option><option value="1d">Cada 1 día</option>
+  </select>
+  <button id="analizar">Analizar</button>
+  <button id="completa">Pantalla completa</button>
+  <button id="flotante">Ventana flotante</button>
+</div>
+<div id="panel">
+  <div class="caja" id="senal"><h2>SEÑAL</h2><div class="grande">—</div></div>
+  <div class="caja"><canvas id="grafica"></canvas></div>
+  <div class="rejilla">
+    <div class="caja"><h2>PROBABILIDAD DE SUBIDA (próxima vela)</h2><div id="probs"></div></div>
+    <div class="caja"><h2>PRUEBA A/B</h2><div id="ab"></div></div>
+    <div class="caja"><h2>ANÁLISIS DE LA MONEDA</h2><div id="analisis"></div></div>
+    <div class="caja"><h2>TU HISTORIAL EN VIVO</h2><div id="historial"></div></div>
+  </div>
+</div>
+<div class="rejilla">
+  <div class="caja"><h2>SIMULADOR (plata ficticia, USDT)</h2>
+    <div class="grande" id="saldo"></div><div id="posicion"></div>
+    <div class="barra"><button id="comprar">Comprar</button><button id="vender">Vender</button><button id="reiniciar">Reiniciar</button></div>
+    <div id="aviso" class="amarillo"></div><div id="ops"></div></div>
+  <div class="caja"><h2>GESTIÓN DE RIESGO</h2>
+    <p><label>Riesgo por jugada (% del saldo) <input id="riesgo" type="number" value="1" min="0.1" max="5" step="0.1"></label></p>
+    <p><label>Stop loss (% bajo la compra) <input id="stop" type="number" value="3" min="0.5" max="30" step="0.5"></label></p>
+    <p><label>Límite de pérdida por día (%) <input id="limite" type="number" value="3" min="1" max="20" step="0.5"></label></p>
+    <div id="calculo" class="gris"></div></div>
+  <div class="caja"><h2>TU CUENTA (Supabase)</h2>
+    <div id="cuenta" class="gris">Sin configurar: tus datos se guardan solo en este navegador.</div>
+    <div id="login" hidden><p><input id="correo" type="email" placeholder="correo"> <input id="clave" type="password" placeholder="contraseña"></p>
+    <button id="entrar">Entrar</button> <button id="crear">Crear cuenta</button></div>
+    <button id="salir" hidden>Salir</button></div>
+</div>
+<p><small>Las probabilidades son cálculos sobre precios pasados, no garantías. No es asesoría financiera.</small></p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<script src="config.js"></script>
+<script id="nucleo">
+const COMISION = 0.001;          // 0,1 % por compra y otro por venta
+const ENTRENO = 1000, REENTRENO = 100, UMBRAL = 0.55;
+
+function ema(v,n){const k=2/(n+1);let e=v[0];return v.map(x=>e=x*k+e*(1-k));}
+
+// Indicadores de cada vela usando solo esa vela y las anteriores
+function indicadores(c){
+  const e12=ema(c,12), e48=ema(c,48);
+  const A=[],B=[];
+  for(let i=0;i<c.length;i++){
+    if(i<50){A.push(null);B.push(null);continue;}
+    let sub=0,baj=0,suma=0,s2=0,vol=0;
+    for(let j=i-13;j<=i;j++){const d=c[j]-c[j-1];d>0?sub+=d:baj-=d;}
+    for(let j=i-19;j<=i;j++){suma+=c[j];s2+=c[j]*c[j];const r=c[j]/c[j-1]-1;vol+=r*r;}
+    const media=suma/20, desv=Math.sqrt(Math.max(s2/20-media*media,0))||1e-9;
+    vol=Math.sqrt(vol/20)||1e-9;
+    const rsi=sub+baj?sub/(sub+baj):0.5;
+    A.push([(e12[i]/e48[i]-1)/vol, (c[i]/c[i-5]-1)/vol, (c[i]/c[i-20]-1)/vol]);  // tendencia
+    B.push([(rsi-0.5)*4, (c[i]-media)/desv, (c[i]/c[i-1]-1)/vol]);               // rebote
+  }
+  return {A,B};
+}
+
+// Regresión logística sencilla
+function entrenar(X,y){
+  const n=X[0].length, w=new Array(n+1).fill(0);
+  for(let it=0;it<150;it++){
+    const g=new Array(n+1).fill(0);
+    for(let i=0;i<X.length;i++){
+      const err=prob(w,X[i])-y[i];
+      g[0]+=err;for(let k=0;k<n;k++)g[k+1]+=err*X[i][k];
+    }
+    for(let k=0;k<=n;k++)w[k]-=0.3*(g[k]/X.length+(k?0.01*w[k]:0));
+  }
+  return w;
+}
+function prob(w,x){
+  let z=w[0];for(let k=0;k<x.length;k++)z+=w[k+1]*Math.max(-4,Math.min(4,x[k]));
+  return 1/(1+Math.exp(-z));
+}
+
+// Prueba hacia adelante: cada tramo se predice con un modelo que no lo ha visto
+function evaluar(c,X){
+  const y=c.map((v,i)=>i+1<c.length?(c[i+1]>v?1:0):null);
+  const pred=[];
+  const ajustar=fin=>{ // aprende solo de velas anteriores a "fin"
+    const xs=[],ys=[];
+    for(let i=Math.max(50,fin-ENTRENO);i<fin;i++){xs.push(X[i]);ys.push(y[i]);}
+    return entrenar(xs,ys);
+  };
+  for(let ini=50+ENTRENO;ini<c.length-1;ini+=REENTRENO){
+    const w=ajustar(ini);
+    for(let i=ini;i<Math.min(ini+REENTRENO,c.length-1);i++)pred.push({i,p:prob(w,X[i]),y:y[i]});
+  }
+  return {pred, actual:prob(ajustar(c.length-1),X[c.length-1])};
+}
+
+function medir(c,pred){
+  let ok=0,suben=0,capital=1,dentro=false,entradas=0;
+  for(const {i,p,y} of pred){
+    ok+=(p>=0.5?1:0)===y; suben+=y;
+    const quiere=p>UMBRAL;
+    if(quiere!==dentro){capital*=1-COMISION; if(quiere)entradas++; dentro=quiere;}
+    if(dentro)capital*=c[i+1]/c[i];
+  }
+  if(dentro)capital*=1-COMISION;
+  const n=pred.length;
+  return {n, acierto:ok/n, base:Math.max(suben,n-suben)/n, neto:capital-1, entradas};
+}
+
+// Elige el mejor en la primera mitad y lo confirma en la segunda
+function analizarPrecios(c){
+  const ind=indicadores(c);
+  const modelos=[['A · Tendencia',ind.A],['B · Rebote',ind.B]].map(([nombre,X])=>{
+    const r=evaluar(c,X), m=Math.floor(r.pred.length/2);
+    return {nombre, actual:r.actual, seleccion:medir(c,r.pred.slice(0,m)), confirma:medir(c,r.pred.slice(m))};
+  });
+  const gana=modelos[0].seleccion.acierto>=modelos[1].seleccion.acierto?modelos[0]:modelos[1];
+  const k=gana.confirma, minimo=Math.max(k.base,0.5)+1.96*Math.sqrt(0.25/k.n);
+  const confiable=k.acierto>minimo && k.neto>0;
+  return {modelos, gana, minimo, confiable,
+          promedio:(modelos[0].actual+modelos[1].actual)/2};
+}
+</script>
+<script id="pantalla">
+const $=id=>document.getElementById(id);
+const pct=(x,d=1)=>(x*100).toFixed(d)+' %';
+const SEG={'1m':60,'5m':300,'15m':900,'1h':3600,'4h':14400,'1d':86400};
+let memoria=[], ocupado=false, reloj, flot=null;
+try{memoria=JSON.parse(localStorage.getItem('historialCripto'))||[];}catch(e){}
+
+async function velas(simbolo,intervalo){
+  let todas=[], fin='';
+  for(let p=0;p<4;p++){
+    const r=await fetch(`https://data-api.binance.vision/api/v3/klines?symbol=${simbolo}&interval=${intervalo}&limit=1000${fin}`);
+    if(!r.ok)throw new Error('No encontré la moneda '+simbolo);
+    const d=await r.json(); if(!d.length)break;
+    todas=d.concat(todas); fin='&endTime='+(d[0][0]-1);
+    if(d.length<1000)break;
+  }
+  const ahora=Date.now();
+  return todas.filter(k=>k[6]<ahora).map(k=>({t:k[0],c:+k[4],vol:+k[7]}));
+}
+
+async function correr(){
+  if(ocupado)return; ocupado=true;
+  const mon=$('moneda').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,''), iv=$('velocidad').value;
+  $('estado').textContent='Calculando '+mon+'…';
+  try{
+    const v=await velas(mon+'USDT',iv);
+    if(v.length<1600)throw new Error('Esta moneda no tiene suficiente historia para esa velocidad. Prueba una más rápida.');
+    await new Promise(r=>setTimeout(r,30));
+    const c=v.map(x=>x.c), r=analizarPrecios(c), ult=v[v.length-1];
+    pintar(mon,iv,v,c,r);
+    anotar(mon,iv,v,r);
+    $('estado').textContent=`${mon}/USDT · precio de cierre ${ult.c} · actualizado ${new Date().toLocaleTimeString()}`;
+  }catch(e){
+    $('estado').textContent='Error: '+(e.message==='Failed to fetch'?'no pude conectarme a Binance. Revisa tu internet.':e.message);
+    $('senal').innerHTML='<h2>SEÑAL</h2><div class="grande gris">Sin datos</div>';
+    ['probs','ab','analisis'].forEach(i=>$(i).textContent='—');
+  }
+  ocupado=false;
+  clearTimeout(reloj); reloj=setTimeout(correr,Math.min(SEG[iv],300)*1000);
+}
+
+function pintar(mon,iv,v,c,r){
+  const p=r.gana.actual;
+  let texto='NO ENTRAR', color='amarillo', razon=`Ningún modelo demostró ventaja suficiente. Necesitaba acertar más de ${pct(r.minimo)} y ganar plata después de comisiones.`;
+  if(r.confiable){
+    if(p>UMBRAL){texto='POSIBLE SUBIDA';color='verde';}
+    else if(p<1-UMBRAL){texto='POSIBLE BAJADA';color='rojo';}
+    else texto='ESPERAR';
+    razon=`Usa el modelo ${r.gana.nombre}, que pasó la prueba. Practícalo en simulado.`;
+  }
+  $('senal').innerHTML=`<h2>SEÑAL · ${mon} · ${iv}</h2><div class="grande ${color}">${texto}</div><small>${razon}</small>`;
+  $('probs').innerHTML=r.modelos.map(m=>`<div>${m.nombre}: <b>${pct(m.actual)}</b></div>`).join('')+
+    `<div class="grande">${pct(r.promedio)}</div><small>Promedio de los dos. Bajada = 100 % menos subida.</small>`;
+  $('ab').innerHTML='<table><tr><th></th><th>A</th><th>B</th></tr>'+
+    [['Acierto, ronda 1',m=>pct(m.seleccion.acierto)],['Acierto, confirmación',m=>pct(m.confirma.acierto)],
+     ['Resultado neto simulado',m=>pct(m.confirma.neto)],['Entradas',m=>m.confirma.entradas]]
+    .map(([t,f])=>`<tr><td>${t}</td>${r.modelos.map(m=>`<td>${f(m)}</td>`).join('')}</tr>`).join('')+
+    `</table><small>Gana la ronda 1: <b>${r.gana.nombre}</b>. ${r.gana.confirma.n} velas por ronda.</small>`;
+
+  const porDia=Math.max(1,Math.round(86400/SEG[iv]));
+  const ant=c[Math.max(0,c.length-1-porDia)], ult=c[c.length-1];
+  let s2=0;for(let i=c.length-100;i<c.length;i++)s2+=(c[i]/c[i-1]-1)**2;
+  const media=c.slice(-200).reduce((a,b)=>a+b)/200, max=Math.max(...c);
+  $('analisis').innerHTML=`<table>
+    <tr><td>Cambio ${iv==='1d'?'1 día':'24 h'}</td><td class="${ult>=ant?'verde':'rojo'}">${pct(ult/ant-1,2)}</td></tr>
+    <tr><td>Movimiento típico por vela</td><td>${pct(Math.sqrt(s2/100),2)}</td></tr>
+    <tr><td>Tendencia (200 velas)</td><td>${ult>media?'Arriba':'Abajo'}</td></tr>
+    <tr><td>Distancia al máximo cargado</td><td>${pct(ult/max-1)}</td></tr>
+    <tr><td>Volumen última vela (USDT)</td><td>${Math.round(v[v.length-1].vol).toLocaleString()}</td></tr></table>`;
+
+  const cv=$('grafica'), d=c.slice(-150), w=cv.width=cv.clientWidth, h=cv.height=180, g=cv.getContext('2d');
+  const lo=Math.min(...d), hi=Math.max(...d);
+  g.strokeStyle=d[d.length-1]>=d[0]?'#3fb950':'#f85149'; g.lineWidth=2; g.beginPath();
+  d.forEach((y,i)=>g[i?'lineTo':'moveTo'](i*w/(d.length-1), h-6-(y-lo)/((hi-lo)||1)*(h-12)));
+  g.stroke();
+  flotar();
+}
+
+// Guarda cada predicción en vivo y la califica cuando cierra la vela siguiente
+function anotar(mon,iv,v,r){
+  const clave=mon+iv, ms=SEG[iv]*1000;
+  for(const h of memoria){
+    if(h.clave!==clave||h.ok!==null)continue;
+    const sig=v.find(x=>x.t===h.t+ms);
+    if(sig)h.ok=(sig.c>h.precio)===(h.p>=0.5);
+  }
+  const u=v[v.length-1];
+  // solo cuenta si la vela siguiente todavía no ha cerrado
+  if(Date.now()<u.t+2*ms && !memoria.some(h=>h.clave===clave&&h.t===u.t))
+    memoria.push({clave,t:u.t,precio:u.c,p:r.promedio,ok:null});
+  memoria=memoria.slice(-2000);
+  try{localStorage.setItem('historialCripto',JSON.stringify(memoria));}catch(e){}
+  subir();
+  const mias=memoria.filter(h=>h.clave===clave), hechas=mias.filter(h=>h.ok!==null);
+  const ok=hechas.filter(h=>h.ok).length;
+  $('historial').innerHTML=`<div class="grande">${hechas.length?pct(ok/hechas.length):'—'}</div>
+    <small>${ok} aciertos de ${hechas.length} predicciones del promedio ya calificadas (${mias.length-hechas.length} pendientes). Con menos de 100 todavía puede ser suerte. Deja la página abierta para juntar datos.</small>`;
+}
+
+function flotar(){ if(flot)flot.document.body.innerHTML=$('senal').innerHTML; }
+
+$('analizar').onclick=correr;
+$('moneda').onchange=$('velocidad').onchange=correr;
+$('completa').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen?.();
+$('flotante').onclick=async()=>{
+  if(!window.documentPictureInPicture){alert('La ventana flotante solo funciona en Chrome o Edge de computador.');return;}
+  flot=await documentPictureInPicture.requestWindow({width:320,height:200});
+  const s=flot.document.createElement('style');s.textContent=document.querySelector('style').textContent;
+  flot.document.head.appendChild(s); flot.onpagehide=()=>flot=null; flotar();
+};
+correr();
+</script>
+<script id="simulador">
+const INICIAL=1000;
+const nuevo=()=>({saldo:INICIAL,pos:null,ops:[],dia:'',saldoDia:INICIAL});
+let sim=nuevo(), sb=null, usuario=null, turno;
+try{sim=JSON.parse(localStorage.getItem('simCripto'))||sim;}catch(e){}
+const num=id=>Math.min(+$(id).max,Math.max(+$(id).min,+$(id).value||+$(id).defaultValue));
+const usd=x=>x.toFixed(2)+' USDT';
+
+function guardar(){
+  try{localStorage.setItem('simCripto',JSON.stringify(sim));}catch(e){}
+  subir(); dibujar();
+}
+function subir(){
+  if(!usuario)return;
+  clearTimeout(turno);
+  turno=setTimeout(async()=>{
+    const {error}=await sb.from('estado').upsert({user_id:usuario.id,datos:{sim,memoria},actualizado:new Date().toISOString()});
+    if(error)$('cuenta').textContent='No pude guardar en la nube: '+error.message;
+  },800);
+}
+function nuevoDia(){
+  const hoy=new Date().toDateString();
+  if(sim.dia!==hoy){sim.dia=hoy;sim.saldoDia=sim.saldo+(sim.pos?sim.pos.monto:0);}
+}
+const bloqueado=()=>sim.saldoDia-(sim.saldo+(sim.pos?sim.pos.monto:0))>=sim.saldoDia*num('limite')/100;
+const tamano=()=>Math.min(sim.saldo/(1+COMISION), sim.saldo*num('riesgo')/num('stop'));
+
+function dibujar(){
+  nuevoDia();
+  $('saldo').textContent=usd(sim.saldo);
+  const p=sim.pos;
+  $('posicion').textContent=p?`Abierta: ${p.mon}, ${usd(p.monto)} a ${p.precio}. Stop en ${+p.stop.toPrecision(6)}`:'Sin posición abierta. El saldo es el efectivo libre.';
+  $('calculo').textContent=`Próxima compra: ${usd(tamano())}. Si toca el stop, pierdes cerca de ${usd(tamano()*(num('stop')/100+2*COMISION))}.`;
+  $('comprar').disabled=!!p||bloqueado(); $('vender').disabled=!p;
+  $('ops').innerHTML=sim.ops.slice(-5).reverse().map(o=>`<div>${o.mon}: <span class="${o.neto>=0?'verde':'rojo'}">${usd(o.neto)}</span> <small>${o.motivo}</small></div>`).join('');
+  if(!p&&bloqueado())$('aviso').textContent='Llegaste al límite de pérdida de hoy. Vuelve mañana.';
+}
+async function api(ruta){
+  const r=await fetch('https://data-api.binance.vision/api/v3/'+ruta);
+  if(!r.ok)throw new Error('Binance no respondió');
+  return r.json();
+}
+const precioDe=async mon=>+(await api('ticker/price?symbol='+mon+'USDT')).price;
+
+function cerrar(precio,motivo){
+  const p=sim.pos; if(!p)return;
+  nuevoDia();
+  const recibe=p.monto*precio/p.precio*(1-COMISION);
+  sim.saldo+=recibe;
+  sim.ops.push({mon:p.mon,entrada:p.precio,salida:precio,neto:recibe-p.monto*(1+COMISION),motivo,t:Date.now()});
+  sim.ops=sim.ops.slice(-200); sim.pos=null; $('aviso').textContent='';
+  // el efectivo ya incluye la comisión pagada al comprar
+  guardar();
+}
+// Revisa si el precio tocó el stop, también mientras la página estuvo cerrada
+async function vigilar(){
+  if(!sim.pos)return;
+  try{
+    let desde=sim.pos.revisado;
+    while(sim.pos){
+      const v=await api(`klines?symbol=${sim.pos.mon}USDT&interval=1m&limit=1000&startTime=${desde}`);
+      if(!sim.pos)return;
+      const toque=v.find(k=>+k[3]<=sim.pos.stop);
+      if(toque){cerrar(Math.min(sim.pos.stop,+toque[1]),'stop loss');return;}
+      if(v.length){const u=v[v.length-1];desde=u[0];sim.pos.revisado=u[0];}
+      if(v.length<1000)break;
+    }
+    guardar();
+  }catch(e){$('aviso').textContent='No pude revisar el stop: '+e.message;}
+}
+$('comprar').onclick=async()=>{
+  if(sim.pos||bloqueado())return;
+  $('comprar').disabled=true;
+  try{
+    const mon=$('moneda').value.trim().toUpperCase().replace(/[^A-Z0-9]/g,'');
+    const precio=await precioDe(mon), monto=tamano();
+    if(!sim.pos&&monto>0){
+      sim.saldo-=monto*(1+COMISION);
+      sim.pos={mon,precio,monto,stop:precio*(1-num('stop')/100),revisado:Date.now()};
+      $('aviso').textContent='';
+    }
+  }catch(e){$('aviso').textContent=e.message;}
+  guardar();
+};
+$('vender').onclick=async()=>{
+  if(!sim.pos)return;
+  try{cerrar(await precioDe(sim.pos.mon),'venta manual');}catch(e){$('aviso').textContent=e.message;}
+};
+$('reiniciar').onclick=()=>{if(confirm('¿Borrar el simulador y volver a 1000?')){sim=nuevo();$('aviso').textContent='';guardar();}};
+['riesgo','stop','limite'].forEach(i=>{
+  try{const v=localStorage.getItem('r_'+i);if(v)$(i).value=v;}catch(e){}
+  $(i).oninput=()=>{try{localStorage.setItem('r_'+i,$(i).value);}catch(e){}dibujar();};
+});
+
+async function sesion(u){
+  usuario=null;
+  $('login').hidden=!!u; $('salir').hidden=!u;
+  $('cuenta').textContent=u?'Conectado: '+u.email:'Entra para guardar tus datos en la nube.';
+  if(!u)return;
+  const {data,error}=await sb.from('estado').select('datos').maybeSingle();
+  if(error){$('cuenta').textContent='Error leyendo la nube: '+error.message;return;}
+  if(data){sim=data.datos.sim||sim;memoria=data.datos.memoria||memoria;}
+  usuario=u; guardar();
+}
+const C=window.CONFIG||{};
+if(C.url&&C.key&&window.supabase){
+  sb=window.supabase.createClient(C.url,C.key);
+  let actual;
+  sb.auth.onAuthStateChange((_,s)=>{const id=s?.user.id||null;if(id!==actual){actual=id;setTimeout(()=>sesion(s?.user||null));}});
+  const acceso=async metodo=>{
+    const {data,error}=await sb.auth[metodo]({email:$('correo').value,password:$('clave').value});
+    if(error)$('cuenta').textContent=error.message;
+    else if(!data.session)$('cuenta').textContent='Revisa tu correo para confirmar la cuenta y luego entra.';
+  };
+  $('entrar').onclick=()=>acceso('signInWithPassword');
+  $('crear').onclick=()=>acceso('signUp');
+  $('salir').onclick=()=>sb.auth.signOut();
+}
+dibujar(); vigilar(); setInterval(vigilar,30000);
+</script>
+</body>
+</html>
